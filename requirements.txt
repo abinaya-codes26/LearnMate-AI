@@ -1,0 +1,7 @@
+streamlit
+pypdf
+numpy
+onnxruntime
+tokenizers
+google-genai
+python-dotenv

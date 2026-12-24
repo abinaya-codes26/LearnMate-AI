@@ -1,11 +1,61 @@
 
 from io import BytesIO
 from collections import Counter
+from pathlib import Path
+import os
 import re
 
+import numpy as np
+import onnxruntime as ort
 import streamlit as st
+from dotenv import load_dotenv
+from google import genai
+from google.genai.errors import APIError
+from tokenizers import Tokenizer
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+load_dotenv(PROJECT_DIR / ".env")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = "gemini-3.6-flash"
+TOKENIZER_PATH = PROJECT_DIR / "models" / "tokenizer.json"
+MODEL_PATH = PROJECT_DIR / "models" / "model.onnx"
+MAX_SEQUENCE_LENGTH = 128
+MIN_CHUNK_LENGTH = 120
+TARGET_CHUNK_LENGTH = 600
+MAX_CHUNK_LENGTH = 1000
+MINIMUM_RELEVANCE_SCORE = 0.45
+IMPORTANT_WORD_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "by",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "have",
+    "how",
+    "in",
+    "is",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "with",
+}
+SECTION_HEADINGS = ("existing gap", "research gap")
 
 
 def extract_text_from_pdf(uploaded_pdf):
@@ -79,99 +129,327 @@ def clean_pdf_text(text):
     return "\n\n".join(final_pages).strip()
 
 
-def get_question_keywords(question):
-    """Return useful words from a student's question."""
-    stop_words = {
-        "a",
-        "an",
-        "and",
-        "are",
-        "can",
-        "does",
-        "for",
-        "how",
-        "in",
-        "is",
-        "of",
-        "on",
-        "the",
-        "to",
-        "what",
-        "when",
-        "where",
-        "which",
-        "why",
-        "with",
-    }
-    words = re.findall(r"[a-z0-9]+(?:[-'][a-z0-9]+)*", question.lower())
-    keywords = [
-        word for word in words if word not in stop_words and len(word) > 1
-    ]
-    return list(dict.fromkeys(keywords))
-
-
 def split_study_text(study_text):
-    """Split study text into smaller paragraphs or sections."""
+    """Split study text into meaningful chunks of moderate length."""
+    if not study_text or not study_text.strip():
+        return []
+
     normalized_text = study_text.replace("\r\n", "\n").replace("\r", "\n")
     blocks = re.split(r"\n\s*\n+", normalized_text)
 
-    paragraphs = []
+    text_units = []
     for block in blocks:
-        lines = [
-            line.strip()
-            for line in block.split("\n")
-            if line.strip()
-        ]
+        lines = [line.strip() for line in block.split("\n") if line.strip()]
         paragraph = " ".join(lines)
-
-        if len(paragraph) > 500:
-            sentences = re.split(r"(?<=[.!?])\s+", paragraph)
-            paragraphs.extend(
-                sentence.strip() for sentence in sentences if sentence.strip()
+        if paragraph:
+            text_units.extend(
+                sentence.strip()
+                for sentence in re.split(r"(?<=[.!?])\s+", paragraph)
+                if sentence.strip()
             )
-        elif paragraph:
-            paragraphs.append(paragraph)
 
-    return paragraphs
+    chunks = []
+    current_chunk = ""
+    for unit in text_units:
+        heading_match = re.search(
+            r"(?i)\b(?:existing gaps|research gaps)\b",
+            unit,
+        )
+        if heading_match:
+            if current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = ""
+
+            current_chunk = unit
+            heading_remainder = unit[heading_match.end():].strip(" :.-")
+            if heading_remainder:
+                chunks.append(current_chunk)
+                current_chunk = ""
+            continue
+
+        if len(unit) > MAX_CHUNK_LENGTH:
+            if current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = ""
+
+            words = unit.split()
+            piece = ""
+            for word in words:
+                candidate = f"{piece} {word}".strip()
+                if piece and len(candidate) > MAX_CHUNK_LENGTH:
+                    chunks.append(piece)
+                    piece = word
+                else:
+                    piece = candidate
+            if piece:
+                current_chunk = piece
+            continue
+
+        candidate = f"{current_chunk} {unit}".strip()
+        if current_chunk and len(candidate) > TARGET_CHUNK_LENGTH:
+            chunks.append(current_chunk)
+            current_chunk = unit
+        else:
+            current_chunk = candidate
+
+    if current_chunk:
+        chunks.append(current_chunk)
+
+    # Merge a short trailing chunk into the previous chunk when possible.
+    if (
+        len(chunks) > 1
+        and len(chunks[-1]) < MIN_CHUNK_LENGTH
+        and len(chunks[-2]) + len(chunks[-1]) + 1 <= MAX_CHUNK_LENGTH
+    ):
+        chunks[-2] = f"{chunks[-2]} {chunks[-1]}"
+        chunks.pop()
+
+    return chunks
 
 
-def calculate_relevance_score(paragraph, keywords):
-    """Return a score based on distinct keywords and their frequency."""
-    paragraph_words = re.findall(
-        r"[a-z0-9]+(?:[-'][a-z0-9]+)*",
-        paragraph.lower(),
+@st.cache_resource
+def load_semantic_resources():
+    """Load and reuse the tokenizer and ONNX session."""
+    tokenizer = Tokenizer.from_file(str(TOKENIZER_PATH))
+    tokenizer.enable_truncation(max_length=MAX_SEQUENCE_LENGTH)
+    tokenizer.enable_padding(length=MAX_SEQUENCE_LENGTH)
+
+    session = ort.InferenceSession(
+        str(MODEL_PATH),
+        providers=["CPUExecutionProvider"],
     )
-    word_counts = Counter(paragraph_words)
-    matched_keywords = [
-        keyword for keyword in keywords if word_counts[keyword] > 0
-    ]
+    return tokenizer, session
 
-    distinct_matches = len(matched_keywords)
-    total_matches = sum(word_counts[keyword] for keyword in matched_keywords)
-    return distinct_matches, total_matches
+
+def create_model_inputs(tokenizer, texts, session):
+    """Tokenize texts and map tensors to the ONNX session's input names."""
+    encodings = tokenizer.encode_batch(texts)
+    tensors_by_name = {
+        "input_ids": np.asarray(
+            [encoding.ids for encoding in encodings],
+            dtype=np.int64,
+        ),
+        "attention_mask": np.asarray(
+            [encoding.attention_mask for encoding in encodings],
+            dtype=np.int64,
+        ),
+        "token_type_ids": np.asarray(
+            [encoding.type_ids for encoding in encodings],
+            dtype=np.int64,
+        ),
+    }
+
+    session_input_names = {
+        input_meta.name for input_meta in session.get_inputs()
+    }
+    missing_inputs = set(tensors_by_name) - session_input_names
+    if missing_inputs:
+        raise RuntimeError(
+            "The ONNX model is missing expected inputs: "
+            + ", ".join(sorted(missing_inputs))
+        )
+
+    return {
+        input_meta.name: tensors_by_name[input_meta.name]
+        for input_meta in session.get_inputs()
+    }
+
+
+def generate_embeddings(tokenizer, session, texts):
+    """Generate sentence embeddings using the model's sentence_embedding output."""
+    model_inputs = create_model_inputs(tokenizer, texts, session)
+    output_names = {
+        output_meta.name for output_meta in session.get_outputs()
+    }
+    if "sentence_embedding" not in output_names:
+        raise RuntimeError(
+            "The ONNX model does not expose a sentence_embedding output."
+        )
+
+    output = session.run(["sentence_embedding"], model_inputs)[0]
+    embeddings = np.asarray(output, dtype=np.float32)
+    expected_shape = (len(texts), 384)
+    if embeddings.shape != expected_shape:
+        raise RuntimeError(
+            f"Expected embeddings with shape {expected_shape}, "
+            f"but got {embeddings.shape}."
+        )
+    return embeddings
+
+
+@st.cache_data
+def get_document_embeddings(study_text):
+    """Chunk a document and cache its embeddings."""
+    chunks = split_study_text(study_text)
+    if not chunks:
+        return [], np.empty((0, 384), dtype=np.float32)
+
+    tokenizer, session = load_semantic_resources()
+    embeddings = generate_embeddings(tokenizer, session, chunks)
+    return chunks, embeddings
+
+
+def cosine_similarity(question_embedding, chunk_embedding):
+    """Calculate cosine similarity between two vectors."""
+    denominator = np.linalg.norm(question_embedding) * np.linalg.norm(
+        chunk_embedding
+    )
+    if denominator == 0:
+        return 0.0
+    return float(np.dot(question_embedding, chunk_embedding) / denominator)
+
+
+def keyword_relevance(question, chunk):
+    """Return lightweight keyword relevance with special section-heading weight."""
+    def normalize_words(text):
+        words = re.findall(r"[a-z0-9]+", text.lower())
+        normalized_words = []
+        for word in words:
+            if len(word) > 3 and word.endswith("s"):
+                word = word[:-1]
+            normalized_words.append(word)
+        return normalized_words
+
+    question_words = normalize_words(question)
+    chunk_words = normalize_words(chunk)
+    important_question_words = {
+        word
+        for word in question_words
+        if len(word) >= 3 and word not in IMPORTANT_WORD_STOPWORDS
+    }
+    if not important_question_words:
+        return 0.0
+
+    chunk_word_set = set(chunk_words)
+    matched_words = important_question_words & chunk_word_set
+    normalized_question = " ".join(question_words)
+    normalized_chunk = " ".join(chunk_words)
+    heading_match = any(
+        heading in normalized_question and heading in normalized_chunk
+        for heading in SECTION_HEADINGS
+    )
+
+    if not heading_match and len(matched_words) < 2:
+        return 0.0
+
+    if heading_match:
+        return 1.0
+    return len(matched_words) / len(important_question_words)
+
+
+def semantic_retrieve(question, chunks):
+    """Return the top three chunks with sufficiently high similarity."""
+    if not question or not question.strip() or not chunks:
+        return []
+
+    tokenizer, session = load_semantic_resources()
+    chunk_embeddings = generate_embeddings(tokenizer, session, chunks)
+    question_embedding = generate_embeddings(
+        tokenizer,
+        session,
+        [question],
+    )[0]
+
+    scored_chunks = [
+        (cosine_similarity(question_embedding, chunk_embedding), chunk)
+        for chunk, chunk_embedding in zip(chunks, chunk_embeddings)
+    ]
+    scored_chunks.sort(key=lambda item: item[0], reverse=True)
+    return [
+        (chunk, score)
+        for score, chunk in scored_chunks[:3]
+        if score >= MINIMUM_RELEVANCE_SCORE
+    ]
 
 
 def find_relevant_paragraphs(question, study_text):
-    """Find the top three paragraphs with the most keyword matches."""
-    keywords = get_question_keywords(question)
-    if not keywords or not study_text.strip():
+    """Retrieve semantically relevant chunks from the study material."""
+    if not question or not question.strip() or not study_text.strip():
         return []
 
-    scored_paragraphs = []
-    seen_paragraphs = set()
+    chunks, chunk_embeddings = get_document_embeddings(study_text)
+    if not chunks:
+        return []
 
-    for paragraph in split_study_text(study_text):
-        duplicate_key = re.sub(r"\s+", " ", paragraph.lower()).strip()
-        if duplicate_key in seen_paragraphs:
-            continue
-        seen_paragraphs.add(duplicate_key)
+    tokenizer, session = load_semantic_resources()
+    question_embedding = generate_embeddings(
+        tokenizer,
+        session,
+        [question],
+    )[0]
 
-        score = calculate_relevance_score(paragraph, keywords)
-        if score[0] > 0:
-            scored_paragraphs.append((score, paragraph))
+    scored_chunks = [
+        (
+            (
+                cosine_similarity(question_embedding, chunk_embedding)
+                + keyword_relevance(question, chunk)
+            )
+            / 2,
+            chunk,
+        )
+        for chunk, chunk_embedding in zip(chunks, chunk_embeddings)
+    ]
+    scored_chunks.sort(key=lambda item: item[0], reverse=True)
+    return [
+        (chunk, score)
+        for score, chunk in scored_chunks[:3]
+        if score >= MINIMUM_RELEVANCE_SCORE
+    ]
 
-    scored_paragraphs.sort(key=lambda item: item[0], reverse=True)
-    return [paragraph for _, paragraph in scored_paragraphs[:3]]
+
+@st.cache_resource
+def initialize_gemini_client(api_key):
+    """Initialize the official Google Gen AI client."""
+    if not api_key:
+        raise ValueError("A Gemini API key is required.")
+    return genai.Client(api_key=api_key)
+
+
+def build_gemini_prompt(question, retrieved_chunk_texts):
+    """Build a grounded prompt from the student's question and retrieved text."""
+    chunks = "\n\n".join(
+        f"[Retrieved chunk {index}]\n{chunk}"
+        for index, chunk in enumerate(retrieved_chunk_texts, start=1)
+    )
+    return (
+        "You are LearnMate AI, a study assistant. Answer the student's "
+        "question using the provided study material as the primary source.\n\n"
+        "Grounding rules:\n"
+        "- Do not invent facts or pretend information is present.\n"
+        "- If the retrieved material does not contain enough information, "
+        "say clearly that it is insufficient.\n"
+        "- You may add general knowledge only when it is useful, but label "
+        "it clearly as 'Additional general knowledge' and distinguish it "
+        "from the uploaded study material.\n"
+        "- Never imply that additional general knowledge came from the "
+        "uploaded material.\n\n"
+        f"Student's question:\n{question}\n\n"
+        f"Retrieved study material:\n{chunks}"
+    )
+
+
+def generate_answer(client, question, retrieved_chunk_texts):
+    """Generate a grounded answer with the configured Gemini model."""
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=build_gemini_prompt(question, retrieved_chunk_texts),
+    )
+    answer = response.text
+    if not answer or not answer.strip():
+        raise ValueError("Gemini returned no usable answer.")
+    return answer.strip()
+
+
+def redact_secrets(text):
+    """Remove known API keys and common secret assignments from text."""
+    redacted_text = text
+    if GEMINI_API_KEY:
+        redacted_text = redacted_text.replace(GEMINI_API_KEY, "[REDACTED]")
+    return re.sub(
+        r"(?i)(api[_-]?key|token|secret|password)(\s*[=:]\s*)[^\s,;]+",
+        r"\1\2[REDACTED]",
+        redacted_text,
+    )
 
 
 # Page configuration
@@ -265,7 +543,7 @@ with notes_column:
 st.header("Ask about your study material")
 st.caption(
     "LearnMate AI searches your uploaded PDF and pasted notes for "
-    "keyword matches. It does not generate answers from general knowledge."
+    "semantic matches, then uses Gemini to generate a grounded answer."
 )
 
 with st.form("question_form"):
@@ -274,8 +552,8 @@ with st.form("question_form"):
         placeholder="Example: What does the author say about photosynthesis?",
     )
     search_submitted = st.form_submit_button(
-        "Find relevant information",
-        icon=":material/search:",
+        "Generate answer",
+        icon=":material/auto_awesome:",
     )
 
 if search_submitted:
@@ -285,17 +563,68 @@ if search_submitted:
         available_text = "\n\n".join(
             text for text in (cleaned_pdf_text, pasted_notes) if text.strip()
         )
-        relevant_paragraphs = find_relevant_paragraphs(
+        relevant_chunks = find_relevant_paragraphs(
             question,
             available_text,
         )
 
-        st.header("Relevant information from your study material")
-        if relevant_paragraphs:
-            for paragraph in relevant_paragraphs:
-                st.text(paragraph)
-                st.caption("Matched study material")
+        if relevant_chunks:
+            retrieved_chunk_texts = [
+                chunk for chunk, _ in relevant_chunks
+            ]
+
+            if not GEMINI_API_KEY:
+                st.error(
+                    "Gemini is not configured. Add GEMINI_API_KEY to the "
+                    ".env file."
+                )
+            else:
+                try:
+                    gemini_client = initialize_gemini_client(
+                        GEMINI_API_KEY
+                    )
+                except ValueError:
+                    st.error(
+                        "Gemini could not be initialized. Check your API key "
+                        "configuration."
+                    )
+                else:
+                    try:
+                        answer = generate_answer(
+                            gemini_client,
+                            question,
+                            retrieved_chunk_texts,
+                        )
+                    except APIError as error:
+                        st.error(
+                            "Gemini could not generate an answer right now. "
+                            "Please try again."
+                        )
+                        error_message = error.message or str(error)
+                        with st.expander("Gemini error details"):
+                            st.text(f"Exception type: {type(error).__name__}")
+                            st.text(
+                                f"Error message: "
+                                f"{redact_secrets(error_message)}"
+                            )
+                    except ValueError:
+                        st.warning(
+                            "Gemini returned no usable answer. Please try "
+                            "again."
+                        )
+                    else:
+                        st.header("Generated answer")
+                        st.markdown(answer)
+
+            with st.expander("Retrieved study material"):
+                for chunk, similarity in relevant_chunks:
+                    st.text(chunk)
+                    st.caption(f"Similarity score: {similarity:.3f}")
         else:
             st.info(
                 "I couldn't find relevant information in your study material."
             )
+            with st.expander("Retrieved study material"):
+                st.caption(
+                    "No relevant paragraphs were found for this question."
+                )
