@@ -405,13 +405,21 @@ def initialize_gemini_client(api_key):
     return genai.Client(api_key=api_key)
 
 
-def build_gemini_prompt(question, retrieved_chunk_texts):
-    """Build a grounded prompt from the student's question and retrieved text."""
-    chunks = "\n\n".join(
-        f"[Retrieved chunk {index}]\n{chunk}"
-        for index, chunk in enumerate(retrieved_chunk_texts, start=1)
-    )
-    return (
+def build_gemini_prompt(
+    question,
+    retrieved_chunk_texts,
+    has_study_material=True,
+):
+    """Build a prompt for grounded or general-knowledge answers."""
+    if not has_study_material:
+        return (
+            "You are LearnMate AI, a study assistant. Answer the student's "
+            "question using your general knowledge.\n\n"
+            "Label the entire answer as 'General knowledge'.\n\n"
+            f"Student's question:\n{question}"
+        )
+
+    prompt = (
         "You are LearnMate AI, a study assistant. Answer the student's "
         "question using the provided study material as the primary source.\n\n"
         "Grounding rules:\n"
@@ -419,25 +427,58 @@ def build_gemini_prompt(question, retrieved_chunk_texts):
         "- If the retrieved material does not contain enough information, "
         "say clearly that it is insufficient.\n"
         "- You may add general knowledge only when it is useful, but label "
-        "it clearly as 'Additional general knowledge' and distinguish it "
-        "from the uploaded study material.\n"
+        "it clearly in a separate section headed 'Additional general "
+        "knowledge' and distinguish it from the uploaded study material.\n"
         "- Never imply that additional general knowledge came from the "
         "uploaded material.\n\n"
         f"Student's question:\n{question}\n\n"
-        f"Retrieved study material:\n{chunks}"
+    )
+    if retrieved_chunk_texts:
+        chunks = "\n\n".join(
+            f"[Retrieved chunk {index}]\n{chunk}"
+            for index, chunk in enumerate(retrieved_chunk_texts, start=1)
+        )
+        return prompt + f"Retrieved study material:\n{chunks}"
+
+    return (
+        prompt
+        + "No relevant information was retrieved from the uploaded study "
+        "material, so the uploaded study material does not cover the "
+        "question. Answer the student's question using your general "
+        "knowledge. Label the entire answer as 'Additional general "
+        "knowledge'. Do not claim that the answer comes from the uploaded "
+        "PDF."
     )
 
 
-def generate_answer(client, question, retrieved_chunk_texts):
+def generate_answer(
+    client,
+    question,
+    retrieved_chunk_texts,
+    has_study_material=True,
+):
     """Generate a grounded answer with the configured Gemini model."""
     response = client.models.generate_content(
         model=GEMINI_MODEL,
-        contents=build_gemini_prompt(question, retrieved_chunk_texts),
+        contents=build_gemini_prompt(
+            question,
+            retrieved_chunk_texts,
+            has_study_material,
+        ),
     )
     answer = response.text
     if not answer or not answer.strip():
         raise ValueError("Gemini returned no usable answer.")
     return answer.strip()
+
+
+def get_answer_heading(has_study_material, relevant_chunks):
+    """Return the answer heading for the current retrieval case."""
+    if not has_study_material:
+        return "General knowledge"
+    if relevant_chunks:
+        return "Generated answer"
+    return "Additional general knowledge"
 
 
 def redact_secrets(text):
@@ -563,68 +604,72 @@ if search_submitted:
         available_text = "\n\n".join(
             text for text in (cleaned_pdf_text, pasted_notes) if text.strip()
         )
+        has_study_material = bool(available_text.strip())
         relevant_chunks = find_relevant_paragraphs(
             question,
             available_text,
         )
+        retrieved_chunk_texts = [
+            chunk for chunk, _ in relevant_chunks
+        ]
 
-        if relevant_chunks:
-            retrieved_chunk_texts = [
-                chunk for chunk, _ in relevant_chunks
-            ]
-
-            if not GEMINI_API_KEY:
+        if not GEMINI_API_KEY:
+            st.error(
+                "Gemini is not configured. Add GEMINI_API_KEY to the "
+                ".env file."
+            )
+        else:
+            try:
+                gemini_client = initialize_gemini_client(
+                    GEMINI_API_KEY
+                )
+            except ValueError:
                 st.error(
-                    "Gemini is not configured. Add GEMINI_API_KEY to the "
-                    ".env file."
+                    "Gemini could not be initialized. Check your API key "
+                    "configuration."
                 )
             else:
                 try:
-                    gemini_client = initialize_gemini_client(
-                        GEMINI_API_KEY
+                    answer = generate_answer(
+                        gemini_client,
+                        question,
+                        retrieved_chunk_texts,
+                        has_study_material,
                     )
-                except ValueError:
+                except APIError as error:
                     st.error(
-                        "Gemini could not be initialized. Check your API key "
-                        "configuration."
+                        "Gemini could not generate an answer right now. "
+                        "Please try again."
+                    )
+                    error_message = error.message or str(error)
+                    with st.expander("Gemini error details"):
+                        st.text(f"Exception type: {type(error).__name__}")
+                        st.text(
+                            f"Error message: "
+                            f"{redact_secrets(error_message)}"
+                        )
+                except ValueError:
+                    st.warning(
+                        "Gemini returned no usable answer. Please try "
+                        "again."
                     )
                 else:
-                    try:
-                        answer = generate_answer(
-                            gemini_client,
-                            question,
-                            retrieved_chunk_texts,
+                    st.header(
+                        get_answer_heading(
+                            has_study_material,
+                            relevant_chunks,
                         )
-                    except APIError as error:
-                        st.error(
-                            "Gemini could not generate an answer right now. "
-                            "Please try again."
-                        )
-                        error_message = error.message or str(error)
-                        with st.expander("Gemini error details"):
-                            st.text(f"Exception type: {type(error).__name__}")
-                            st.text(
-                                f"Error message: "
-                                f"{redact_secrets(error_message)}"
-                            )
-                    except ValueError:
-                        st.warning(
-                            "Gemini returned no usable answer. Please try "
-                            "again."
-                        )
-                    else:
-                        st.header("Generated answer")
-                        st.markdown(answer)
+                    )
+                    st.markdown(answer)
 
-            with st.expander("Retrieved study material"):
-                for chunk, similarity in relevant_chunks:
-                    st.text(chunk)
-                    st.caption(f"Similarity score: {similarity:.3f}")
-        else:
-            st.info(
-                "I couldn't find relevant information in your study material."
-            )
-            with st.expander("Retrieved study material"):
-                st.caption(
-                    "No relevant paragraphs were found for this question."
-                )
+        if has_study_material:
+            if relevant_chunks:
+                with st.expander("Retrieved study material"):
+                    for chunk, similarity in relevant_chunks:
+                        st.text(chunk)
+                        st.caption(f"Similarity score: {similarity:.3f}")
+            else:
+                with st.expander("Retrieved study material"):
+                    st.caption(
+                        "No relevant paragraphs were found for this question."
+                    )
